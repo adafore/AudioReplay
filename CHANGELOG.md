@@ -1,5 +1,11 @@
 # Změny
 
+## 1.4.0 — 13. 12. 2026
+
+- Dlouhé ukládání ukazuje na obrazovce Záznam i v oznámení fázi a procenta postupu, včetně měření špiček, enkódování a dokončení souboru.
+- Aktivní plán se během nahrávacího intervalu pokouší každých 15 minut obnovit ukončenou službu. Pokud Android mikrofon z pozadí nepovolí, zůstává připravené oznámení k ruční aktivaci.
+- Ruční Pozastavit/Zastavit u plánu pozastaví nahrávání do dalšího místního dne. Plán lze v záložce Plán také vypnout úplně.
+
 ## 1.3.0 — 26. 10. 2026
 
 - Jednorázové a týdenní plánování s více intervaly denně, přes půlnoc, přepočtem místních časů a slučováním překryvů.

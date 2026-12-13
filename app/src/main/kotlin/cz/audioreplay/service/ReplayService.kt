@@ -1,398 +1,1 @@
-package cz.audioreplay.service
-
-import android.app.*
-import android.content.*
-import android.content.pm.ServiceInfo
-import android.os.*
-import androidx.core.app.NotificationCompat
-import cz.audioreplay.*
-import cz.audioreplay.audio.CaptureDriver
-import cz.audioreplay.audio.CaptureListener
-import cz.audioreplay.audio.CaptureFailure
-import android.Manifest
-import android.content.pm.PackageManager
-import androidx.core.content.ContextCompat
-import cz.audioreplay.controls.*
-import cz.audioreplay.core.Durations
-import cz.audioreplay.core.PressGate
-import cz.audioreplay.core.AudioEdit
-import cz.audioreplay.core.SegmentStore
-import cz.audioreplay.core.PcmGain
-import cz.audioreplay.core.ScheduleClock
-import cz.audioreplay.core.ScheduleConfig
-import kotlinx.coroutines.*
-import kotlinx.coroutines.flow.*
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
-import java.io.File
-import java.util.UUID
-import java.time.Instant
-import java.time.ZoneId
-
-class ReplayService : Service() {
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
-    private val controls = Mutex()
-    private val encoder = Mutex()
-    private val gate = PressGate()
-    private lateinit var capture: CaptureDriver
-    private val g get() = graph
-    private var stopping = false
-    private var foreground = false
-    private var captureSession = false
-    private var editingJob: String? = null
-    private var captureWanted = false
-    private var captureOpen = false
-    private var sessionRate: Int? = null
-    private var captureGeneration = 0L
-    private var recoveryJob: Job? = null
-    private var planArmed = false
-
-    override fun onCreate() {
-        super.onCreate(); instance = this
-        g.state.update { it.copy(serviceRunning = true) }
-        capture = g.captureFactory()
-        RecordingNotice.ensure(this)
-        scope.launch {
-            g.settings.collect { settings ->
-                g.store.setBufferSeconds(settings.bufferDurationSec)
-                if (foreground) updateNotification()
-                updateControls(this@ReplayService)
-            }
-        }
-        scope.launch {
-            g.state.map { Triple(it.status, it.availableSeconds > 0, it.pendingExports) }.distinctUntilChanged().collect {
-                updateControls(this@ReplayService)
-            }
-        }
-        scope.launch {
-            g.schedules.collect { config -> if (planArmed) controls.withLock {
-                if (config.enabled) evaluatePlan(config) else {
-                    planArmed = false; g.state.update { it.copy(planArmed = false,nextPlanChangeMs = null) }
-                    stopCapture(CaptureStatus.PAUSED,"Pl√°n vypnut√Ω. Buffer z≈Øst√°v√° pro ruƒçn√≠ ulo≈æen√≠.",false)
-                }
-            } }
-        }
-        scope.launch {
-            while (isActive) {
-                if (planArmed) controls.withLock { if (planArmed) evaluatePlan(g.schedules.value) }
-                g.state.update { it.copy(availableSeconds = g.store.availableSeconds(), cacheBytes = g.store.cacheBytes()) }
-                if (foreground) updateNotification()
-                delay(1000)
-            }
-        }
-    }
-    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (intent?.action == EDIT) {
-            try {
-                startForeground(NOTIFICATION, notification(), if (captureSession) microphoneType() else processingType())
-                foreground = true
-                edit(intent)
-            } catch (e: Exception) {
-                g.message("√öpravu nelze spustit: ${e.localizedMessage}"); if (!captureSession) stopSelf()
-            }
-            return START_NOT_STICKY
-        }
-        if (intent == null || intent.action !in setOf(START,ARM_SCHEDULE)) { if (!foreground) stopSelf(); return START_NOT_STICKY }
-        try {
-            captureSession = true
-            startForeground(NOTIFICATION, notification(), microphoneType())
-            foreground = true
-        } catch (e: Exception) {
-            g.state.update { it.copy(status = CaptureStatus.ERROR, message = "Android nepovolil spu≈°tƒõn√≠ mikrofonu: ${e.localizedMessage}") }
-            stopSelf(); return START_NOT_STICKY
-        }
-        scope.launch { controls.withLock {
-            stopping = false
-            g.settingsReady.await()
-            if (intent.getStringExtra("source") == "widget" && !g.settings.value.widgetEnabled) {
-                if (g.state.value.status == CaptureStatus.IDLE && g.state.value.pendingExports == 0) stopSelf()
-                return@withLock
-            }
-            if (intent.action == ARM_SCHEDULE) {
-                try {
-                    g.scheduleReady.await()
-                    check(g.schedules.value.rules.any { it.enabled }) { "Nejprve p≈ôidejte alespo≈à jeden zapnut√Ω interval." }
-                    check(ScheduleAlarms.canSchedule(this@ReplayService)) { "Povolte v Androidu p≈ôesn√© bud√≠ky a p≈ôipomenut√≠." }
-                    planArmed = true
-                    g.state.update { it.copy(planArmed = true) }
-                    g.scheduleRepository.setEnabled(true)
-                    evaluatePlan(g.schedules.value.copy(enabled = true))
-                    ScheduleAlarms.clearNotice(this@ReplayService)
-                } catch (e: Exception) {
-                    disarmPlan()
-                    g.message("Pl√°n nelze aktivovat: ${e.localizedMessage}")
-                    if (!captureWanted && g.store.availableFrames() == 0L) stopSelf()
-                }
-            } else {
-                disarmPlan().join()
-                if (!captureWanted) beginCaptureRequest()
-            }
-            updateNotification()
-        } }
-        return START_NOT_STICKY
-    }
-
-    private fun beginCaptureRequest() {
-        sessionRate = null; captureWanted = true
-        g.state.update { it.copy(status = CaptureStatus.STARTING,message = null,interruptionCount = 0) }
-        recoveryJob?.cancel()
-        recoveryJob = scope.launch {
-            while (isActive && captureWanted) {
-                controls.withLock { if (captureWanted && !captureOpen) tryCapture() }
-                delay(2000)
-            }
-        }
-    }
-    private fun disarmPlan(): Job {
-        planArmed = false
-        g.state.update { it.copy(planArmed = false,nextPlanChangeMs = null) }
-        return g.scope.launch { g.scheduleRepository.setEnabled(false) }
-    }
-    fun onScheduledAlarm() { scope.launch { controls.withLock { if (planArmed) evaluatePlan(g.schedules.value) } } }
-    private suspend fun evaluatePlan(config: ScheduleConfig) {
-        val decision = ScheduleClock.evaluate(config,Instant.now(),ZoneId.systemDefault())
-        ScheduleAlarms.refresh(this,config)
-        g.state.update { it.copy(nextPlanChangeMs = decision.nextChange?.toEpochMilli()) }
-        if (decision.record) {
-            if (!captureWanted) beginCaptureRequest()
-        } else if (captureWanted || captureOpen) {
-            stopCapture(CaptureStatus.PLANNED,"Interval skonƒçil. Mikrofon je vypnut√Ω; buffer z≈Øst√°v√° pro ruƒçn√≠ ulo≈æen√≠ do dal≈°√≠ho spu≈°tƒõn√≠.",false)
-        } else if (g.state.value.status != CaptureStatus.PLANNED) {
-            g.state.update { it.copy(status = CaptureStatus.PLANNED,message = "Pl√°n je aktivn√≠. Mikrofon je do dal≈°√≠ho intervalu vypnut√Ω.") }
-        }
-    }
-
-    /** Runs only in the already user-started microphone foreground service. */
-    private suspend fun tryCapture() {
-        if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
-            captureFailed(CaptureFailure("Povolte mikrofon v nastaven√≠ aplikace a z√°znam znovu spus≈•te.", false))
-            return
-        }
-        val generation = ++captureGeneration
-        try {
-            val reason = withContext(Dispatchers.IO) { capture.stop(); capture.blockedReason() }
-            if (!captureWanted) return
-            if (reason != null) { waiting(reason); return }
-            val rate = withContext(Dispatchers.IO) {
-                capture.start(sessionRate, object : CaptureListener {
-                    override fun onAvailability(available: Boolean) { scope.launch { controls.withLock {
-                        if (!captureWanted || generation != captureGeneration || !captureOpen) return@withLock
-                        if (available) g.state.update { it.copy(status = CaptureStatus.RECORDING,
-                            message = if (it.interruptionCount > 0) "Mikrofon je opƒõt dostupn√Ω. Pokraƒçuji v dosavadn√≠ historii; zvuk bƒõhem p≈ôeru≈°en√≠ chyb√≠." else null) }
-                        else waiting("Mikrofon doƒçasnƒõ pou≈æ√≠v√° jin√° aplikace nebo je vypnut√Ω. ƒåek√°m a automaticky nav√°≈æu.")
-                        updateNotification()
-                    } } }
-                    override fun onFailure(failure: CaptureFailure) { scope.launch { controls.withLock {
-                        if (!captureWanted || generation != captureGeneration) return@withLock
-                        captureFailed(failure)
-                    } } }
-                })
-            }
-            sessionRate = rate
-            captureOpen = true
-            g.state.update { it.copy(status = CaptureStatus.WAITING, sampleRate = rate, availableSeconds = g.store.availableSeconds()) }
-        } catch (e: CancellationException) { throw e }
-        catch (e: Exception) {
-            if (captureWanted) captureFailed(CaptureFailure(e.localizedMessage ?: "Mikrofon zat√≠m nen√≠ dostupn√Ω.",
-                e !is SecurityException && e !is java.io.IOException && e !is IllegalArgumentException))
-        }
-        updateNotification()
-    }
-    private fun waiting(message: String) {
-        g.state.update { it.copy(status = CaptureStatus.WAITING, message = message,
-            interruptionCount = it.interruptionCount + if (it.status == CaptureStatus.RECORDING) 1 else 0) }
-    }
-    private fun captureFailed(failure: CaptureFailure) {
-        captureOpen = false
-        captureGeneration++ // Late callbacks from the failed stream cannot revive it.
-        if (failure.recoverable) waiting(failure.message + " Automaticky zkus√≠m pokraƒçovat po uvolnƒõn√≠ mikrofonu.")
-        else {
-            captureWanted = false
-            if (planArmed) disarmPlan()
-            g.state.update { it.copy(status = CaptureStatus.ERROR, message = failure.message) }
-        }
-        updateNotification()
-    }
-
-    fun command(action: String, source: String = "notification", seconds: Int? = null) {
-        when (action) {
-            SAVE -> save(source, seconds)
-            PAUSE -> { captureWanted = false; val disarmed = disarmPlan(); scope.launch { controls.withLock {
-                disarmed.join()
-                if (g.state.value.status in setOf(CaptureStatus.RECORDING, CaptureStatus.WAITING, CaptureStatus.PLANNED, CaptureStatus.STARTING)) stopCapture(CaptureStatus.PAUSED,
-                    "Pozastaveno. Po pokraƒçov√°n√≠ zaƒçne nov√° historie; pauza nebude spojena do souvisl√©ho z√°znamu.", false)
-                updateNotification()
-            } } }
-            STOP -> {
-                stopping = true; captureWanted = false; val disarmed = disarmPlan()
-                scope.launch { controls.withLock {
-                    disarmed.join()
-                    stopCapture(CaptureStatus.IDLE, "Z√°znam zastaven. Doƒçasn√Ω buffer byl uvolnƒõn.", true)
-                    captureSession = false
-                    if (g.state.value.pendingExports == 0) stopSelf() else updateNotification()
-                } }
-            }
-        }
-    }
-    private suspend fun stopCapture(status: CaptureStatus, message: String?, discard: Boolean) {
-        captureWanted = false
-        recoveryJob?.cancel(); recoveryJob = null
-        captureGeneration++
-        withContext(Dispatchers.IO) { capture.stop(); if (discard) g.store.close() }
-        captureOpen = false
-        g.state.update { it.copy(status = status, message = message, availableSeconds = g.store.availableSeconds()) }
-    }
-    private fun save(source: String, seconds: Int? = null) {
-        if (stopping) { g.message("Z√°znam se ukonƒçuje."); return }
-        if (g.state.value.status !in setOf(CaptureStatus.RECORDING, CaptureStatus.WAITING, CaptureStatus.PLANNED, CaptureStatus.PAUSED, CaptureStatus.ERROR)) return
-        val settings = g.settings.value
-        if (!gate.accept(source, SystemClock.elapsedRealtime(), settings.doublePress)) {
-            g.message("Pro ulo≈æen√≠ stisknƒõte stejn√© tlaƒç√≠tko je≈°tƒõ jednou do 0,9 s.")
-            android.widget.Toast.makeText(this, "Stisknƒõte je≈°tƒõ jednou pro ulo≈æen√≠", android.widget.Toast.LENGTH_SHORT).show(); return
-        }
-        if (g.state.value.pendingExports >= 3) { g.message("Fronta obsahuje 3 exporty. Vyƒçkejte na dokonƒçen√≠."); return }
-        val snapshot = try { g.store.snapshot(seconds?.coerceIn(1,3600) ?: settings.saveDurationSec) } catch (e: Exception) { g.message(e.localizedMessage ?: "Nen√≠ dostupn√Ω zvuk."); return }
-        g.state.update { it.copy(pendingExports = it.pendingExports + 1, message = "Ukl√°d√°m ${(snapshot.durationUs / 1_000_000)} s dostupn√© historie‚Ä¶") }
-        scope.launch {
-            val temp = File(g.recordings.staging, "${UUID.randomUUID()}.m4a.tmp")
-            try {
-                encoder.withLock {
-                    val wake = (getSystemService(POWER_SERVICE) as PowerManager).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "AudioReplay:export")
-                    wake.acquire(30 * 60 * 1000L)
-                    try {
-                        val context = currentCoroutineContext()
-                        withContext(Dispatchers.IO) { g.exporter.encode(snapshot, temp, settings.bitrate, gainDb = PcmGain.DEFAULT_DB,preventClipping = true) { context.ensureActive() } }
-                        g.mediaReady.await()
-                        val saved = g.recordings.publish(temp, snapshot, settings.bitrate, settings.publicStorage)
-                        g.state.update { it.copy(lastSaved = saved.name, message = "Ulo≈æeno: ${saved.name}") }
-                        if (settings.vibration) vibrate()
-                    } finally { if (wake.isHeld) wake.release() }
-                }
-            } catch (e: CancellationException) { throw e }
-            catch (e: Exception) { g.message("Ulo≈æen√≠ se nezda≈ôilo: ${e.localizedMessage}. Ulo≈æit m≈Ø≈æete znovu, dokud je √∫sek v bufferu.") }
-            finally {
-                temp.delete(); snapshot.close()
-                g.state.update { it.copy(pendingExports = (it.pendingExports - 1).coerceAtLeast(0)) }
-                if ((!captureSession || stopping) && g.state.value.pendingExports == 0) stopSelf() else if (foreground) updateNotification()
-            }
-        }
-        updateNotification()
-    }
-    private fun edit(intent: Intent) {
-        if (g.state.value.pendingExports >= 3) {
-            g.message("Fronta obsahuje 3 √∫lohy. Vyƒçkejte na dokonƒçen√≠.")
-            if (!captureSession && g.state.value.pendingExports == 0) stopSelf()
-            return
-        }
-        val id = requireNotNull(intent.getStringExtra("recording"))
-        val requested = AudioEdit(intent.getLongExtra("from",0),intent.getLongExtra("to",0),intent.getIntExtra("gain",0))
-        val settings = g.settings.value
-        g.state.update { it.copy(pendingExports = it.pendingExports + 1, message = "√öprava nahr√°vky je p≈ôipraven√° ve frontƒõ.") }
-        scope.launch {
-            val jobId = UUID.randomUUID().toString()
-            val pcm = File(g.recordings.staging,"$jobId.pcm.tmp")
-            val temp = File(g.recordings.staging,"$jobId.m4a.tmp")
-            var snapshot: SegmentStore.Snapshot? = null
-            try {
-                encoder.withLock {
-                    g.mediaReady.await()
-                    val recording = requireNotNull(g.database.recordings().find(id)) { "Nahr√°vka u≈æ neexistuje." }
-                    requested.validate(recording.durationUs)
-                    editingJob = jobId
-                    g.state.update { it.copy(editingName = recording.name, editProgress = 0f) }
-                    val wake = (getSystemService(POWER_SERVICE) as PowerManager).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK,"AudioReplay:edit")
-                    wake.acquire(30 * 60 * 1000L)
-                    try {
-                        val context = currentCoroutineContext()
-                        val decoded = withContext(Dispatchers.IO) {
-                            g.editor.decode(g.recordings.uri(recording),requested,pcm,
-                                { p -> g.state.update { it.copy(editProgress = p * 0.55f) } }) { context.ensureActive() }
-                        }
-                        snapshot = decoded
-                        withContext(Dispatchers.IO) { g.exporter.encode(decoded,temp,settings.bitrate,
-                            onProgress = { p -> g.state.update { it.copy(editProgress = 0.55f + p * 0.4f) } }) { context.ensureActive() } }
-                        val saved = g.recordings.publish(temp,decoded,settings.bitrate,recording.publicStorage)
-                        g.state.update { it.copy(lastSaved = saved.name, message = "Upraven√° kopie: ${saved.name}") }
-                        if (settings.vibration) vibrate()
-                    } finally { if(wake.isHeld) wake.release() }
-                }
-            } catch (e: CancellationException) { throw e }
-            catch (e: Exception) { g.message("√öprava se nezda≈ôila: ${e.localizedMessage}") }
-            finally {
-                snapshot?.close(); pcm.delete(); temp.delete()
-                val clearProgress = editingJob == jobId
-                if (clearProgress) editingJob = null
-                g.state.update { it.copy(pendingExports = (it.pendingExports - 1).coerceAtLeast(0),
-                    editProgress = if(clearProgress) null else it.editProgress,editingName = if(clearProgress) null else it.editingName) }
-                if ((!captureSession || stopping) && g.state.value.pendingExports == 0) stopSelf() else if (foreground) updateNotification()
-            }
-        }
-        updateNotification()
-    }
-    private fun vibrate() {
-        val vibrator = if (Build.VERSION.SDK_INT >= 31) getSystemService(VibratorManager::class.java).defaultVibrator
-            else @Suppress("DEPRECATION") (getSystemService(VIBRATOR_SERVICE) as Vibrator)
-        vibrator.vibrate(VibrationEffect.createOneShot(65, VibrationEffect.DEFAULT_AMPLITUDE))
-    }
-    private fun updateNotification() {
-        if (!foreground) return
-        try {
-            val type = if (!captureSession) processingType() else microphoneType()
-            startForeground(NOTIFICATION, notification(), type)
-        } catch (e: Exception) { g.message("Ozn√°men√≠: ${e.localizedMessage}") }
-    }
-    private fun notification(): Notification {
-        val state = g.state.value
-        val private = g.settings.value.privateNotification
-        val title = when (state.status) {
-            CaptureStatus.RECORDING -> "AudioReplay ¬∑ Mikrofon nahr√°v√°"
-            CaptureStatus.PAUSED -> "AudioReplay ¬∑ Pozastaveno"
-            CaptureStatus.STARTING -> "AudioReplay ¬∑ Spou≈°tƒõn√≠"
-            CaptureStatus.WAITING -> "AudioReplay ¬∑ ƒåek√°m na mikrofon, automaticky nav√°≈æu"
-            CaptureStatus.PLANNED -> "AudioReplay ¬∑ Pl√°n aktivn√≠, mikrofon vypnut√Ω"
-            CaptureStatus.ERROR -> "AudioReplay ¬∑ Mikrofon nebƒõ≈æ√≠"
-            else -> if (state.editingName != null) "AudioReplay ¬∑ Upravuji nahr√°vku" else if (state.pendingExports > 0) "AudioReplay ¬∑ Dokonƒçuji export" else "AudioReplay ¬∑ Zastaveno"
-        }
-        val builder = NotificationCompat.Builder(this, RecordingNotice.CHANNEL).setSmallIcon(R.drawable.ic_replay)
-            .setContentTitle(title).setContentText(if(!g.settings.value.notificationDetails) "Klepnut√≠m otev≈ôete AudioReplay" else if (state.status == CaptureStatus.PLANNED)
-                state.nextPlanChangeMs?.let { "Dal≈°√≠ spu≈°tƒõn√≠: ${java.text.SimpleDateFormat("EEE d. M. HH:mm",java.util.Locale.getDefault()).format(java.util.Date(it))}" } ?: "Pl√°n dokonƒçen ¬∑ buffer lze ruƒçnƒõ ulo≈æit"
-                else "Historie ${state.availableSeconds.toInt()} s ¬∑ √ölohy ${state.pendingExports}")
-            .setContentIntent(openActivity(this)).setOngoing(true).setOnlyAlertOnce(true)
-            .setCategory(NotificationCompat.CATEGORY_SERVICE).setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
-            .setVisibility(if (private) NotificationCompat.VISIBILITY_PRIVATE else NotificationCompat.VISIBILITY_PUBLIC)
-        if (private) builder.setPublicVersion(NotificationCompat.Builder(this, RecordingNotice.CHANNEL).setSmallIcon(R.drawable.ic_replay).setContentTitle(title).build())
-        if (!stopping && captureSession && g.settings.value.notificationActions) {
-            builder.addAction(0, "Ulo≈æit ${Durations.label(g.settings.value.saveDurationSec)}", controlIntent(this, SAVE, "notification"))
-            if (planArmed) builder.addAction(0, "Vypnout pl√°n",controlIntent(this,PAUSE,"notification"))
-            else if (state.status in setOf(CaptureStatus.RECORDING, CaptureStatus.WAITING, CaptureStatus.STARTING)) builder.addAction(0, "Pozastavit", controlIntent(this, PAUSE, "notification"))
-            else builder.addAction(0, "Pokraƒçovat", openActivity(this, resume = true))
-        }
-        if (captureSession && g.settings.value.notificationActions) builder.addAction(0, "Zastavit", controlIntent(this, STOP, "notification"))
-        return builder.build()
-    }
-    private fun microphoneType(): Int = if (Build.VERSION.SDK_INT >= 30) ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE else 0
-    private fun processingType(): Int = if (Build.VERSION.SDK_INT >= 35) ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROCESSING else ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
-    override fun onBind(intent: Intent?): IBinder? = null
-    override fun onTimeout(startId: Int, fgsType: Int) { command(STOP); scope.launch { delay(1000); stopSelf() } }
-    override fun onDestroy() {
-        captureWanted = false; captureGeneration++
-        instance = null
-        scope.cancel()
-        runCatching { capture.stop(); g.store.close() }
-        g.state.update { it.copy(status = if (it.status == CaptureStatus.ERROR) CaptureStatus.ERROR else CaptureStatus.IDLE,
-            serviceRunning = false, availableSeconds = 0.0,planArmed = false,nextPlanChangeMs = null) }
-        stopForeground(STOP_FOREGROUND_REMOVE)
-        updateControls(this)
-        super.onDestroy()
-    }
-    companion object {
-        @Volatile var instance: ReplayService? = null; private set
-        const val START = "cz.audioreplay.START"
-        const val SAVE = "cz.audioreplay.SAVE"
-        const val PAUSE = "cz.audioreplay.PAUSE"
-        const val STOP = "cz.audioreplay.STOP"
-        const val EDIT = "cz.audioreplay.EDIT"
-        const val ARM_SCHEDULE = "cz.audioreplay.ARM_SCHEDULE"
-        private const val NOTIFICATION = 1
-    }
-}
+Y™Áäx-ÆÈ‹j◊ù¢Îi∫⁄+äßj[hëÈ‹¢ÈÌÛﬂ<NãZñã≠¶Îeäw¨’¡Öç≠ÖùîÅçËπÖ’ë•Ω…ï¡±Ö‰πÕï…Ÿ•çî4(4)•µ¡Ω…–ÅÖπë…Ω•êπÖ¡¿∏®4)•µ¡Ω…–ÅÖπë…Ω•êπçΩπ—ïπ–∏®4)•µ¡Ω…–ÅÖπë…Ω•êπçΩπ—ïπ–π¡¥πMï…Ÿ•çï%πôº4)•µ¡Ω…–ÅÖπë…Ω•êπΩÃ∏®4)•µ¡Ω…–ÅÖπë…Ω•ë‡πçΩ…îπÖ¡¿π9Ω—•ô•çÖ—•ΩπΩµ¡Ö–4)•µ¡Ω…–ÅçËπÖ’ë•Ω…ï¡±Ö‰∏®4)•µ¡Ω…–ÅçËπÖ’ë•Ω…ï¡±Ö‰πÖ’ë•ºπÖ¡—’…ï…•Ÿï»4)•µ¡Ω…–ÅçËπÖ’ë•Ω…ï¡±Ö‰πÖ’ë•ºπÖ¡—’…ï1•Õ—ïπï»4)•µ¡Ω…–ÅçËπÖ’ë•Ω…ï¡±Ö‰πÖ’ë•ºπÖ¡—’…ïÖ•±’…î4)•µ¡Ω…–ÅÖπë…Ω•êπ5Öπ•ôïÕ–4)•µ¡Ω…–ÅÖπë…Ω•êπçΩπ—ïπ–π¡¥πAÖç≠Öùï5ÖπÖùï»4)•µ¡Ω…–ÅÖπë…Ω•ë‡πçΩ…îπçΩπ—ïπ–πΩπ—ï·—Ωµ¡Ö–4)•µ¡Ω…–ÅçËπÖ’ë•Ω…ï¡±Ö‰πçΩπ—…Ω±Ã∏®4)•µ¡Ω…–ÅçËπÖ’ë•Ω…ï¡±Ö‰πçΩ…îπ’…Ö—•ΩπÃ4)•µ¡Ω…–ÅçËπÖ’ë•Ω…ï¡±Ö‰πçΩ…îπA…ïÕÕÖ—î4)•µ¡Ω…–ÅçËπÖ’ë•Ω…ï¡±Ö‰πçΩ…îπ’ë•Ωë•–4)•µ¡Ω…–ÅçËπÖ’ë•Ω…ï¡±Ö‰πçΩ…îπMïùµïπ—M—Ω…î4)•µ¡Ω…–ÅçËπÖ’ë•Ω…ï¡±Ö‰πçΩ…îπAçµÖ•∏4)•µ¡Ω…–ÅçËπÖ’ë•Ω…ï¡±Ö‰πçΩ…îπMç°ïë’±ï±Ωç¨4)•µ¡Ω…–ÅçËπÖ’ë•Ω…ï¡±Ö‰πçΩ…îπMç°ïë’±ïΩπô•ú4)•µ¡Ω…–Å≠Ω—±•π‡πçΩ…Ω’—•πïÃ∏®4)•µ¡Ω…–Å≠Ω—±•π‡πçΩ…Ω’—•πïÃπô±Ω‹∏®4)•µ¡Ω…–Å≠Ω—±•π‡πçΩ…Ω’—•πïÃπÕÂπåπ5’—ï‡4)•µ¡Ω…–Å≠Ω—±•π‡πçΩ…Ω’—•πïÃπÕÂπåπ›•—°1Ωç¨4)•µ¡Ω…–Å©ÖŸÑπ•ºπ•±î4)•µ¡Ω…–Å©ÖŸÑπ’—•∞πUU%4)•µ¡Ω…–Å©ÖŸÑπ—•µîπ%πÕ—Öπ–4)•µ¡Ω…–Å©ÖŸÑπ—•µîπiΩπï%ê4(4)ç±ÖÕÃÅIï¡±ÖÂMï…Ÿ•çîÄËÅMï…Ÿ•çî†§ÅÏ4(ÄÄÄÅ¡…•ŸÖ—îÅŸÖ∞ÅÕçΩ¡îÄÙÅΩ…Ω’—•πïMçΩ¡î°M’¡ï…Ÿ•ÕΩ…)Ωà†§Ä¨Å•Õ¡Ö—ç°ï…Ãπ5Ö•∏π•µµïë•Ö—î§4(ÄÄÄÅ¡…•ŸÖ—îÅŸÖ∞ÅçΩπ—…Ω±ÃÄÙÅ5’—ï‡†§4(ÄÄÄÅ¡…•ŸÖ—îÅŸÖ∞ÅïπçΩëï»ÄÙÅ5’—ï‡†§4(ÄÄÄÅ¡…•ŸÖ—îÅŸÖ∞ÅùÖ—îÄÙÅA…ïÕÕÖ—î†§4(ÄÄÄÅ¡…•ŸÖ—îÅ±Ö—ï•π•–ÅŸÖ»ÅçÖ¡—’…îËÅÖ¡—’…ï…•Ÿï»4(ÄÄÄÅ¡…•ŸÖ—îÅŸÖ∞ÅúÅùï–†§ÄÙÅù…Ö¡†4(ÄÄÄÅ¡…•ŸÖ—îÅŸÖ»ÅÕ—Ω¡¡•πúÄÙÅôÖ±Õî4(ÄÄÄÅ¡…•ŸÖ—îÅŸÖ»ÅôΩ…ïù…Ω’πêÄÙÅôÖ±Õî4(ÄÄÄÅ¡…•ŸÖ—îÅŸÖ»ÅçÖ¡—’…ïMïÕÕ•Ω∏ÄÙÅôÖ±Õî4(ÄÄÄÅ¡…•ŸÖ—îÅŸÖ»Åïë•—•πù)ΩàËÅM—…•πú¸ÄÙÅπ’±∞4(ÄÄÄÅ¡…•ŸÖ—îÅŸÖ»ÅçÖ¡—’…ï]Öπ—ïêÄÙÅôÖ±Õî4(ÄÄÄÅ¡…•ŸÖ—îÅŸÖ»ÅçÖ¡—’…ï=¡ï∏ÄÙÅôÖ±Õî4(ÄÄÄÅ¡…•ŸÖ—îÅŸÖ»ÅÕïÕÕ•ΩπIÖ—îËÅ%π–¸ÄÙÅπ’±∞4(ÄÄÄÅ¡…•ŸÖ—îÅŸÖ»ÅçÖ¡—’…ïïπï…Ö—•Ω∏ÄÙÄ¡04(ÄÄÄÅ¡…•ŸÖ—îÅŸÖ»Å…ïçΩŸï…Â)ΩàËÅ)Ωà¸ÄÙÅπ’±∞4(ÄÄÄÅ¡…•ŸÖ—îÅŸÖ»Å¡±Öπ…µïêÄÙÅôÖ±Õî4(4(ÄÄÄÅΩŸï……•ëîÅô’∏ÅΩπ…ïÖ—î†§ÅÏ4(ÄÄÄÄÄÄÄÅÕ’¡ï»πΩπ…ïÖ—î†§ÏÅ•πÕ—ÖπçîÄÙÅ—°•Ã4(ÄÄÄÄÄÄÄÅúπÕ—Ö—îπ’¡ëÖ—îÅÏÅ•–πçΩ¡‰°Õï…Ÿ•çïI’ππ•πúÄÙÅ—…’î§ÅÙ4(ÄÄÄÄÄÄÄÅçÖ¡—’…îÄÙÅúπçÖ¡—’…ïÖç—Ω…‰†§4(ÄÄÄÄÄÄÄÅIïçΩ…ë•πù9Ω—•çîπïπÕ’…î°—°•Ã§4(ÄÄÄÄÄÄÄÅÕçΩ¡îπ±Ö’πç†ÅÏ4(ÄÄÄÄÄÄÄÄÄÄÄÅúπÕï——•πùÃπçΩ±±ïç–ÅÏÅÕï——•πùÃÄ¥¯4(ÄÄÄÄÄÄÄÄÄÄÄÄÄÄÄÅúπÕ—Ω…îπÕï—	’ôôï…MïçΩπëÃ°Õï——•πùÃπâ’ôôï…’…Ö—•ΩπMïå§4(ÄÄÄÄÄÄÄÄÄÄÄÄÄÄÄÅ•òÄ°ôΩ…ïù…Ω’πê§Å’¡ëÖ—ï9Ω—•ô•çÖ—•Ω∏†§4(ÄÄÄÄÄÄÄÄÄÄÄÄÄÄÄÅ’¡ëÖ—ïΩπ—…Ω±Ã°—°•ÕIï¡±ÖÂMï…Ÿ•çî§4(ÄÄÄÄÄÄÄÄÄÄÄÅÙ4(ÄÄÄÄÄÄÄÅÙ4(ÄÄÄÄÄÄÄÅÕçΩ¡îπ±Ö’πç†ÅÏ4(ÄÄÄÄÄÄÄÄÄÄÄÅúπÕ—Ö—îπµÖ¿ÅÏÅQ…•¡±î°•–πÕ—Ö—’Ã∞Å•–πÖŸÖ•±Öâ±ïMïçΩπëÃÄ¯Ä¿∞Å•–π¡ïπë•πù·¡Ω…—Ã§ÅÙπë•Õ—•πç—Uπ—•±°Öπùïê†§πçΩ±±ïç–ÅÏ4(ÄÄÄÄÄÄÄÄÄÄÄÄÄÄÄÅ’¡ëÖ—ïΩπ—…Ω±Ã°—°•ÕIï¡±ÖÂMï…Ÿ•çî§4(ÄÄÄÄÄÄÄÄÄÄÄÅÙ4(ÄÄÄÄÄÄÄÅÙ4(ÄÄÄÄÄÄÄÅÕçΩ¡îπ±Ö’πç†ÅÏ4(ÄÄÄÄÄÄÄÄÄÄÄÅúπÕç°ïë’±ïÃπçΩ±±ïç–ÅÏÅçΩπô•úÄ¥¯Å•òÄ°¡±Öπ…µïê§ÅçΩπ—…Ω±Ãπ›•—°1Ωç¨ÅÏ4(ÄÄÄÄÄÄÄÄÄÄÄÄÄÄÄÅ•òÄ°çΩπô•úπïπÖâ±ïê§ÅïŸÖ±’Ö—ïA±Ö∏°çΩπô•ú§Åï±ÕîÅÏ4(ÄÄÄÄÄÄÄÄÄÄÄÄÄÄÄÄÄÄÄÅ¡±Öπ…µïêÄÙÅôÖ±ÕîÏÅúπÕ—Ö—îπ’¡ëÖ—îÅÏÅ•–πçΩ¡‰°¡±Öπ…µïêÄÙÅôÖ±Õî±πï·—A±Öπ°Öπùï5ÃÄÙÅπ’±∞§ÅÙ4(ÄÄÄÄÄÄÄÄÄÄÄÄÄÄÄÄÄÄÄÅÕ—Ω¡Ö¡—’…î°Ö¡—’…ïM—Ö—’ÃπAUM∞âA≥Ö∏ÅŸÂ¡π’”Ù∏Å	’ôôï»ÅÎΩÕ”Ö€ÑÅ¡…ºÅ…◊5ª¥Å’±ø˘ïª¥∏à±ôÖ±Õî§4(ÄÄÄÄÄÄÄÄÄÄÄÄÄÄÄÅÙ4(ÄÄÄÄÄÄÄÄÄÄÄÅÙÅÙ4(ÄÄÄÄÄÄÄÅÙ4(ÄÄÄÄÄÄÄÅÕçΩ¡îπ±Ö’πç†ÅÏ4(ÄÄÄÄÄÄÄÄÄÄÄÅ›°•±îÄ°•Õç—•Ÿî§ÅÏ4(ÄÄÄÄÄÄÄÄÄÄÄÄÄÄÄÅ•òÄ°¡±Öπ…µïê§ÅçΩπ—…Ω±Ãπ›•—°1Ωç¨ÅÏÅ•òÄ°¡±Öπ…µïê§ÅïŸÖ±’Ö—ïA±Ö∏°úπÕç°ïë’±ïÃπŸÖ±’î§ÅÙ4(ÄÄÄÄÄÄÄÄÄÄÄÄÄÄÄÅúπÕ—Ö—îπ’¡ëÖ—îÅÏÅ•–πçΩ¡‰°ÖŸÖ•±Öâ±ïMïçΩπëÃÄÙÅúπÕ—Ω…îπÖŸÖ•±Öâ±ïMïçΩπëÃ†§∞ÅçÖç°ï	Â—ïÃÄÙÅúπÕ—Ω…îπçÖç°ï	Â—ïÃ†§§ÅÙ4(ÄÄÄÄÄÄÄÄÄÄÄÄÄÄÄÅ•òÄ°ôΩ…ïù…Ω’πê§Å’¡ëÖ—ï9Ω—•ô•çÖ—•Ω∏†§4(ÄÄÄÄÄÄÄÄÄÄÄÄÄÄÄÅëï±Ö‰†ƒ¿¿¿§4(ÄÄÄÄÄÄÄÄÄÄÄÅÙ4(ÄÄÄÄÄÄÄÅÙ4(ÄÄÄÅÙ4(ÄÄÄÅΩŸï……•ëîÅô’∏ÅΩπM—Ö…—ΩµµÖπê°•π—ïπ–ËÅ%π—ïπ–¸∞Åô±ÖùÃËÅ%π–∞ÅÕ—Ö…—%êËÅ%π–§ËÅ%π–ÅÏ4(ÄÄÄÄÄÄÄÅ•òÄ°•π—ïπ–¸πÖç—•Ω∏ÄÙÙÅ%P§ÅÏ4(ÄÄÄÄÄÄÄÄÄÄÄÅ—…‰ÅÏ4(ÄÄÄÄÄÄÄÄÄÄÄÄÄÄÄÅÕ—Ö…—Ω…ïù…Ω’πê°9=Q%%Q%=8∞ÅπΩ—•ô•çÖ—•Ω∏†§∞Å•òÄ°çÖ¡—’…ïMïÕÕ•Ω∏§Åµ•ç…Ω¡°ΩπïQÂ¡î†§Åï±ÕîÅ¡…ΩçïÕÕ•πùQÂ¡î†§§4(ÄÄÄÄÄÄÄÄÄÄÄÄÄÄÄÅôΩ…ïù…Ω’πêÄÙÅ—…’î4(ÄÄÄÄÄÄÄÄÄÄÄÄÄÄÄÅïë•–°•π—ïπ–§4(ÄÄÄÄÄÄÄÄÄÄÄÅÙÅçÖ—ç†Ä°îËÅ·çï¡—•Ω∏§ÅÏ4(ÄÄÄÄÄÄÄÄÄÄÄÄÄÄÄÅúπµïÕÕÖùî†ãi¡…ÖŸ‘Åπï±ÈîÅÕ¡’Õ—•–ËÄëÌîπ±ΩçÖ±•Èïë5ïÕÕÖùïÙà§ÏÅ•òÄ†ÖçÖ¡—’…ïMïÕÕ•Ω∏§ÅÕ—Ω¡Mï±ò†§4(ÄÄÄÄÄÄÄÄÄÄÄÅÙ4(ÄÄÄÄÄÄÄÄÄÄÄÅ…ï—’…∏ÅMQIQ}9=Q}MQ%-d4(ÄÄÄÄÄÄÄÅÙ4(ÄÄÄÄÄÄÄÅ•òÄ°•π—ïπ–ÄÙÙÅπ’±∞ÅÒÅ•π—ïπ–πÖç—•Ω∏ÄÖ•∏ÅÕï—=ò°MQIP±I5}M!U1§§ÅÏÅ•òÄ†ÖôΩ…ïù…Ω’πê§ÅÕ—Ω¡Mï±ò†§ÏÅ…ï—’…∏ÅMQIQ}9=Q}MQ%-dÅÙ4(ÄÄÄÄÄÄÄÅ—…‰ÅÏ4(ÄÄÄÄÄÄÄÄÄÄÄÅçÖ¡—’…ïMïÕÕ•Ω∏ÄÙÅ—…’î4(ÄÄÄÄÄÄÄÄÄÄÄÅÕ—Ö…—Ω…ïù…Ω’πê°9=Q%%Q%=8∞ÅπΩ—•ô•çÖ—•Ω∏†§∞Åµ•ç…Ω¡°ΩπïQÂ¡î†§§4(ÄÄÄÄÄÄÄÄÄÄÄÅôΩ…ïù…Ω’πêÄÙÅ—…’î4(ÄÄÄÄÄÄÄÅÙÅçÖ—ç†Ä°îËÅ·çï¡—•Ω∏§ÅÏ4(ÄÄÄÄÄÄÄÄÄÄÄÅúπÕ—Ö—îπ’¡ëÖ—îÅÏÅ•–πçΩ¡‰°Õ—Ö—’ÃÄÙÅÖ¡—’…ïM—Ö—’ÃπII=H∞ÅµïÕÕÖùîÄÙÄâπë…Ω•êÅπï¡ΩŸΩ±•∞ÅÕ¡◊Ö”mª¥Åµ•≠…ΩôΩπ‘ËÄëÌîπ±ΩçÖ±•Èïë5ïÕÕÖùïÙà§ÅÙ4(ÄÄÄÄÄÄÄÄÄÄÄÅ•òÄ°•π—ïπ–πÖç—•Ω∏ÄÙÙÅI5}M!U1ÄòòÅúπÕç°ïë’±ïÃπŸÖ±’îπïπÖâ±ïê§ÅÏ4(ÄÄÄÄÄÄÄÄÄÄÄÄÄÄÄÅMç°ïë’±ï±Ö…µÃπÖç—•ŸÖ—•Ωπ9Ω—•çî°—°•Ã§4(ÄÄÄÄÄÄÄÄÄÄÄÄÄÄÄÅMç°ïë’±ï±Ö…µÃπ…ïô…ïÕ†°—°•Ã±úπÕç°ïë’±ïÃπŸÖ±’î§4(ÄÄÄÄÄÄÄÄÄÄÄÅÙ4(ÄÄÄÄÄÄÄÄÄÄÄÅÕ—Ω¡Mï±ò†§ÏÅ…ï—’…∏ÅMQIQ}9=Q}MQ%-d4(ÄÄÄÄÄÄÄÅÙ4(ÄÄÄÄÄÄÄÅÕçΩ¡îπ±Ö’πç†ÅÏÅçΩπ—…Ω±Ãπ›•—°1Ωç¨ÅÏ4(ÄÄÄÄÄÄÄÄÄÄÄÅÕ—Ω¡¡•πúÄÙÅôÖ±Õî4(ÄÄÄÄÄÄÄÄÄÄÄÅúπÕï——•πùÕIïÖë‰πÖ›Ö•–†§4(ÄÄÄÄÄÄÄÄÄÄÄÅ•òÄ°•π—ïπ–πùï—M—…•πù·—…Ñ†âÕΩ’…çîà§ÄÙÙÄâ›•ëùï–àÄòòÄÖúπÕï——•πùÃπŸÖ±’îπ›•ëùï—πÖâ±ïê§ÅÏ4(ÄÄÄÄÄÄÄÄÄÄÄÄÄÄÄÅ•òÄ°úπÕ—Ö—îπŸÖ±’îπÕ—Ö—’ÃÄÙÙÅÖ¡—’…ïM—Ö—’Ãπ%1ÄòòÅúπÕ—Ö—îπŸÖ±’îπ¡ïπë•πù·¡Ω…—ÃÄÙÙÄ¿§ÅÕ—Ω¡Mï±ò†§4(ÄÄÄÄÄÄÄÄÄÄÄÄÄÄÄÅ…ï—’…π›•—°1Ωç¨4(ÄÄÄÄÄÄÄÄÄÄÄÅÙ4(ÄÄÄÄÄÄÄÄÄÄÄÅ•òÄ°•π—ïπ–πÖç—•Ω∏ÄÙÙÅI5}M!U1§ÅÏ4(ÄÄÄÄÄÄÄÄÄÄÄÄÄÄÄÅ—…‰ÅÏ4(ÄÄÄÄÄÄÄÄÄÄÄÄÄÄÄÄÄÄÄÅúπÕç°ïë’±ïIïÖë‰πÖ›Ö•–†§4(ÄÄÄÄÄÄÄÄÄÄÄÄÄÄÄÄÄÄÄÅç°ïç¨°úπÕç°ïë’±ïÃπŸÖ±’îπ…’±ïÃπÖπ‰ÅÏÅ•–πïπÖâ±ïêÅÙ§ÅÏÄâ9ï©¡…ŸîÅ√e•ëï©—îÅÖ±ïÕ¡ø Å©ïëï∏ÅÈÖ¡π’”ÙÅ•π—ï…ŸÖ∞∏àÅÙ4(ÄÄÄÄÄÄÄÄÄÄÄÄÄÄÄÄÄÄÄÅç°ïç¨°Mç°ïë’±ï±Ö…µÃπçÖπMç°ïë’±î°—°•ÕIï¡±ÖÂMï…Ÿ•çî§§ÅÏÄâAΩŸΩ±—îÅÿÅπë…Ω•ë‘Å√eïÕª§Åâ’ìµ≠‰ÅÑÅ√e•¡Ωµïπ’”¥∏àÅÙ4(ÄÄÄÄÄÄÄÄÄÄÄÄÄÄÄÄÄÄÄÅ¡±Öπ…µïêÄÙÅ—…’î4(ÄÄÄÄÄÄÄÄÄÄÄÄÄÄÄÄÄÄÄÅúπÕ—Ö—îπ’¡ëÖ—îÅÏÅ•–πçΩ¡‰°¡±Öπ…µïêÄÙÅ—…’î§ÅÙ4(ÄÄÄÄÄÄÄÄÄÄÄÄÄÄÄÄÄÄÄÅúπÕç°ïë’±ïIï¡ΩÕ•—Ω…‰πÕï—πÖâ±ïê°—…’î§4(ÄÄÄÄÄÄÄÄÄÄÄÄÄÄÄÄÄÄÄÅïŸÖ±’Ö—ïA±Ö∏°úπÕç°ïë’±ïÃπŸÖ±’îπçΩ¡‰°ïπÖâ±ïêÄÙÅ—…’î§§4(ÄÄÄÄÄÄÄÄÄÄÄÄÄÄÄÄÄÄÄÅMç°ïë’±ï±Ö…µÃπç±ïÖ…9Ω—•çî°—°•ÕIï¡±ÖÂMï…Ÿ•çî§4(ÄÄÄÄÄÄÄÄÄÄÄÄÄÄÄÅÙÅçÖ—ç†Ä°îËÅ·çï¡—•Ω∏§ÅÏ4(ÄÄÄÄÄÄÄÄÄÄÄÄÄÄÄÄÄÄÄÅë•ÕÖ…µA±Ö∏†§4(ÄÄÄÄÄÄÄÄÄÄÄÄÄÄÄÄÄÄÄÅúπµïÕÕÖùî†âA≥Ö∏Åπï±ÈîÅÖ≠—•ŸΩŸÖ–ËÄëÌîπ±ΩçÖ±•Èïë5ïÕÕÖùïÙà§4(ÄÄÄÄÄÄÄÄÄÄÄÄÄÄÄÄÄÄÄÅ•òÄ†ÖçÖ¡—’…ï]Öπ—ïêÄòòÅúπÕ—Ω…îπÖŸÖ•±Öâ±ï…ÖµïÃ†§ÄÙÙÄ¡0§ÅÕ—Ω¡Mï±ò†§4(ÄÄÄÄÄÄÄÄÄÄÄÄÄÄÄÅÙ4(ÄÄÄÄÄÄÄÄÄÄÄÅÙÅï±ÕîÅÏ4(ÄÄÄÄÄÄÄÄÄÄÄÄÄÄÄÅë•ÕÖ…µA±Ö∏†§π©Ω•∏†§4(ÄÄÄÄÄÄÄÄÄÄÄÄÄÄÄÅ•òÄ†ÖçÖ¡—’…ï]Öπ—ïê§Åâïù•πÖ¡—’…ïIï≈’ïÕ–†§4(ÄÄÄÄÄÄÄÄÄÄÄÅÙ4(ÄÄÄÄÄÄÄÄÄÄÄÅ’¡ëÖ—ï9Ω—•ô•çÖ—•Ω∏†§4(ÄÄÄÄÄÄÄÅÙÅÙ4(ÄÄÄÄÄÄÄÅ…ï—’…∏ÅMQIQ}9=Q}MQ%-d4(ÄÄÄÅÙ4(4(ÄÄÄÅ¡…•ŸÖ—îÅô’∏Åâïù•πÖ¡—’…ïIï≈’ïÕ–†§ÅÏ4(ÄÄÄÄÄÄÄÅÕïÕÕ•ΩπIÖ—îÄÙÅπ’±∞ÏÅçÖ¡—’…ï]Öπ—ïêÄÙÅ—…’î4(ÄÄÄÄÄÄÄÅúπÕ—Ö—îπ’¡ëÖ—îÅÏÅ•–πçΩ¡‰°Õ—Ö—’ÃÄÙÅÖ¡—’…ïM—Ö—’ÃπMQIQ%9±µïÕÕÖùîÄÙÅπ’±∞±•π—ï……’¡—•ΩπΩ’π–ÄÙÄ¿§ÅÙ4(ÄÄÄÄÄÄÄÅ…ïçΩŸï…Â)Ωà¸πçÖπçï∞†§4(ÄÄÄÄÄÄÄÅ…ïçΩŸï…Â)ΩàÄÙÅÕçΩ¡îπ±Ö’πç†ÅÏ4(ÄÄÄÄÄÄÄÄÄÄÄÅ›°•±îÄ°•Õç—•ŸîÄòòÅçÖ¡—’…ï]Öπ—ïê§ÅÏ4(ÄÄÄÄÄÄÄÄÄÄÄÄÄÄÄÅçΩπ—…Ω±Ãπ›•—°1Ωç¨ÅÏÅ•òÄ°çÖ¡—’…ï]Öπ—ïêÄòòÄÖçÖ¡—’…ï=¡ï∏§Å—…ÂÖ¡—’…î†§ÅÙ4(ÄÄÄÄÄÄÄÄÄÄÄÄÄÄÄÅëï±Ö‰†»¿¿¿§4(ÄÄÄÄÄÄÄÄÄÄÄÅÙ4(ÄÄÄÄÄÄÄÅÙ4(ÄÄÄÅÙ4(ÄÄÄÅ¡…•ŸÖ—îÅô’∏Åë•ÕÖ…µA±Ö∏†§ËÅ)ΩàÅÏ4(ÄÄÄÄÄÄÄÅ¡±Öπ…µïêÄÙÅôÖ±Õî4(ÄÄÄÄÄÄÄÅúπÕ—Ö—îπ’¡ëÖ—îÅÏÅ•–πçΩ¡‰°¡±Öπ…µïêÄÙÅôÖ±Õî±πï·—A±Öπ°Öπùï5ÃÄÙÅπ’±∞§ÅÙ4(ÄÄÄÄÄÄÄÅ…ï—’…∏ÅúπÕçΩ¡îπ±Ö’πç†ÅÏÅúπÕç°ïë’±ïIï¡ΩÕ•—Ω…‰πÕï—πÖâ±ïê°ôÖ±Õî§ÅÙ4(ÄÄÄÅÙ4(ÄÄÄÅ¡…•ŸÖ—îÅÕ’Õ¡ïπêÅô’∏Å¡Ö’ÕïA±ÖπΩ…QΩëÖ‰°ë•ÕçÖ…ë	’ôôï»ËÅ	ΩΩ±ïÖ∏§ÅÏ4(ÄÄÄÄÄÄÄÅúπÕç°ïë’±ïIï¡ΩÕ•—Ω…‰π¡Ö’ÕïΩ…QΩëÖ‰†§4(ÄÄÄÄÄÄÄÅŸÖ∞ÅçΩπô•úÄÙÅúπÕç°ïë’±ïÃπŸÖ±’îπçΩ¡‰°µÖπ’Ö±AÖ’ÕïÖ—îÄÙÅ©ÖŸÑπ—•µîπ1ΩçÖ±Ö—îππΩ‹†§§4(ÄÄÄÄÄÄÄÅïŸÖ±’Ö—ïA±Ö∏°çΩπô•ú§4(ÄÄÄÄÄÄÄÅ•òÄ°ë•ÕçÖ…ë	’ôôï»§ÅÕ—Ω¡Ö¡—’…î°Ö¡—’…ïM—Ö—’ÃπA199∞â9Ö°ÀÖ€Öª¥Å¡≥Öπ‘Å©îÅŸÂ¡π’”§ÅëºÅÎµ”e≠Ñ∏Å	’ôôï»ÅâÂ∞Å’ŸΩ±ªm∏∏à±—…’î§4(ÄÄÄÄÄÄÄÅ’¡ëÖ—ï9Ω—•ô•çÖ—•Ω∏†§4(ÄÄÄÅÙ4(ÄÄÄÅô’∏ÅΩπMç°ïë’±ïë±Ö…¥†§ÅÏÅÕçΩ¡îπ±Ö’πç†ÅÏÅçΩπ—…Ω±Ãπ›•—°1Ωç¨ÅÏÅ•òÄ°¡±Öπ…µïê§ÅïŸÖ±’Ö—ïA±Ö∏°úπÕç°ïë’±ïÃπŸÖ±’î§ÅÙÅÙÅÙ4(ÄÄÄÅ¡…•ŸÖ—îÅÕ’Õ¡ïπêÅô’∏ÅïŸÖ±’Ö—ïA±Ö∏°çΩπô•úËÅMç°ïë’±ïΩπô•ú§ÅÏ4(ÄÄÄÄÄÄÄÅŸÖ∞Åëïç•Õ•Ω∏ÄÙÅMç°ïë’±ï±Ωç¨πïŸÖ±’Ö—î°çΩπô•ú±%πÕ—Öπ–ππΩ‹†§±iΩπï%êπÕÂÕ—ïµïôÖ’±–†§§4(ÄÄÄÄÄÄÄÅMç°ïë’±ï±Ö…µÃπ…ïô…ïÕ†°—°•Ã±çΩπô•ú§4(ÄÄÄÄÄÉ|Ú⁄$z{-ÆÈ‹j◊ùv∂RÊ7Vó&RÉ3¢c¢¬ê–¢G'í∞–¢f¬6ˆÁFWáB“7W'&VÁD6˜&˜WFñÊT6ˆÁFWáBÇê–¢f¬FV6ˆFVB“vóFÑ6ˆÁFWáBÑFó7F6ÜW'2‰îÚí∞–¢rÊVFóF˜"ÊFV6ˆFRÜrÁ&V6˜&FñÊw2ÁW&íá&V6˜&FñÊrí«&WVW7FVB«6“¿–¢≤”‚rÁ7FFRÁWFFR≤óBÊ6˜íÜVFóE&ˆw&W72“¢„SVbí““í≤6ˆÁFWáBÊVÁ7W&T7FófRÇí––¢––¢6Ê6Ü˜B“FV6ˆFV@–¢vóFÑ6ˆÁFWáBÑFó7F6ÜW'2‰îÚí≤rÊWá˜'FW"ÊVÊ6ˆFRÜFV6ˆFVB«FV◊«6WGFñÊw2Ê&óG&FR¿–¢ˆÂ&ˆw&W72“≤”‚rÁ7FFRÁWFFR≤óBÊ6˜íÜVFóE&ˆw&W72“„SVb≤¢„Fbí““í≤6ˆÁFWáBÊVÁ7W&T7FófRÇí“––¢f¬6fVB“rÁ&V6˜&FñÊw2ÁV&∆ó6ÇáFV◊∆FV6ˆFVB«6WGFñÊw2Ê&óG&FR«&V6˜&FñÊrÁV&∆ñ57F˜&vRê–¢rÁ7FFRÁWFFR≤óBÊ6˜íÜ∆7E6fVB“6fVBÊÊ÷R¬÷W76vR“%W&fVÏ:∂˜ñS¢G∑6fVBÊÊ÷W“"í––¢ñbá6WGFñÊw2Áfñ'&Fñˆ‚ífñ'&FRÇê–¢“fñÊ∆«í≤ñbáv∂RÊó4ÜV∆Bív∂RÁ&V∆V6RÇí––¢––¢“6F6ÇÜS¢6Ê6V∆∆Fñˆ‰WÜ6WFñˆ‚í≤Fá&˜rR––¢6F6ÇÜS¢WÜ6WFñˆ‚í≤rÊ÷W76vRÇ,9ß&f6RÊW¶FYññ∆¢G∂RÊ∆ˆ6∆ó¶VD÷W76vW“"í––¢fñÊ∆«í∞–¢6Ê6Ü˜CÚÊ6∆˜6RÇì≤6“ÊFV∆WFRÇì≤FV◊ÊFV∆WFRÇê–¢f¬6∆V%&ˆw&W72“VFóFñÊt¶ˆ"”“¶ˆ$ñ@–¢ñbÜ6∆V%&ˆw&W72íVFóFñÊt¶ˆ"“ÁV∆¿–¢rÁ7FFRÁWFFR≤óBÊ6˜íáVÊFñÊtWá˜'G2“ÜóBÁVÊFñÊtWá˜'G2“íÊ6ˆW&6TD∆V7BÉí¿–¢VFóE&ˆw&W72“ñbÜ6∆V%&ˆw&W72íÁV∆¬V«6RóBÊVFóE&ˆw&W72∆VFóFñÊtÊ÷R“ñbÜ6∆V%&ˆw&W72íÁV∆¬V«6RóBÊVFóFñÊtÊ÷Rí––¢ñbÇÇ6GW&U6W76ñˆ‚«¬7F˜ñÊríbbrÁ7FFRÁf«VRÁVÊFñÊtWá˜'G2”“í7F˜6V∆bÇíV«6RñbÜf˜&Vw&˜VÊBíWFFTÊ˜Fñfñ6Fñˆ‚Çê–¢––¢––¢WFFTÊ˜Fñfñ6Fñˆ‚Çê–¢––¢&ófFRgV‚fñ'&FRÇí∞–¢f¬fñ'&F˜"“ñbÑ'Vñ∆BÂdU%4îÙ‚Â4DµÙîÂB„“3ívWE7ó7FV’6W'fñ6RÖfñ'&F˜$÷ÊvW#£¶6∆72Ê¶fíÊFVfV«Efñ'&F˜ –¢V«6R7W&W72Ç$DU$T4DîÙ‚"íÜvWE7ó7FV’6W'fñ6RÖdî%$Dı%ı4U%dî4Rí2fñ'&F˜"ê–¢fñ'&F˜"Áfñ'&FRÖfñ'&Fñˆ‰VffV7BÊ7&VFTˆÊU6Ü˜BÉcR¬fñ'&Fñˆ‰VffV7B‰DTdT≈EÙ’ƒïETDRíê–¢––¢&ófFRgV‚WFFTÊ˜Fñfñ6Fñˆ‚Çí∞–¢ñbÇf˜&Vw&˜VÊBí&WGW&‡–¢G'í∞–¢f¬GóR“ñbÇ6GW&U6W76ñˆ‚í&ˆ6W76ñÊuGóRÇíV«6R÷ñ7&˜ÜˆÊUGóRÇê–¢7F'Df˜&Vw&˜VÊBÑ‰ıDîdî4DîÙ‚¬Ê˜Fñfñ6Fñˆ‚Çí¬GóRê–¢“6F6ÇÜS¢WÜ6WFñˆ‚í≤rÊ÷W76vRÇ$˜¶Ï:÷VÏ:”¢G∂RÊ∆ˆ6∆ó¶VD÷W76vW“"í––¢––¢&ófFRgV‚Ê˜Fñfñ6Fñˆ‚Çì¢Ê˜Fñfñ6Fñˆ‚∞–¢f¬7FFR“rÁ7FFRÁf«VP–¢f¬&ófFR“rÁ6WGFñÊw2Áf«VRÁ&ófFTÊ˜Fñfñ6Fñˆ‡–¢f¬FóF∆R“vÜV‚á7FFRÁ7FGW2í∞–¢6GW&U7FGW2Â$T4ı$Dî‰r”‚$VFñı&W∆í+r÷ñ∑&ˆfˆ‚Êá,:l: –¢6GW&U7FGW2ÂU4TB”‚$VFñı&W∆í+r˜¶7FfVÊÚ –¢6GW&U7FGW2Â5D%Dî‰r”‚$VFñı&W∆í+r7˜\ZLI∂Ï:“ –¢6GW&U7FGW2ÂtïDî‰r”‚$VFñı&W∆í+rH∆Vº:“Ê÷ñ∑&ˆfˆ‚¬WFˆ÷Fñ6∑íÊl:[ÁR –¢6GW&U7FGW2Âƒ‰‰TB”‚$VFñı&W∆í+rÃ:‚∑FófÏ:“¬÷ñ∑&ˆfˆ‚góÁWL;“ –¢6GW&U7FGW2‰U%$ı"”‚$VFñı&W∆í+r÷ñ∑&ˆfˆ‚ÊV,Iº[Ï:“ –¢V«6R”‚ñbá7FFRÊVFóFñÊtÊ÷R“ÁV∆¬í$VFñı&W∆í+rW&gV¶íÊá,:f∑R"V«6Rñbá7FFRÁVÊFñÊtWá˜'G2‚í$VFñı&W∆í+rFˆ∂ˆÏH◊V¶íWá˜'B"V«6R$VFñı&W∆í+r¶7FfVÊÚ –¢––¢f¬'Vñ∆FW"“Ê˜Fñfñ6Fñˆ‰6ˆ◊B‰'Vñ∆FW"áFÜó2¬&V6˜&FñÊtÊ˜Fñ6R‰4Ñ‰‰T¬íÁ6WE6÷∆ƒñ6ˆ‚Ö"ÊG&v&∆RÊñ5˜&W∆íê–¢Á6WD6ˆÁFVÁEFóF∆RáFóF∆RíÁ6WD6ˆÁFVÁEFWáBÜñbÇrÁ6WGFñÊw2Áf«VRÊÊ˜Fñfñ6Fñˆ‰FWFñ«2í$∂∆WÁWL:÷“˜FWlYñWFRVFñı&W∆í"V«6Rñbá7FFRÁ7FGW2”“6GW&U7FGW2Âƒ‰‰TBê–¢7FFRÊÊWáE∆‰6ÜÊvT◊3ÚÊ∆WB≤$FÃZ:“7\ZLI∂Ï:”¢G∂¶fÁFWáBÂ6ñ◊∆TFFTf˜&÷BÇ$TTRB‚“‚ÑÉ¶÷“"∆¶fÁWFñ¬‰∆ˆ6∆RÊvWDFVfV«BÇííÊf˜&÷BÜ¶fÁWFñ¬‰FFRÜóBíó“"“Û¢%Ã:‚Fˆ∂ˆÏH÷V‚+r'VffW"«¶R'\H÷ÏI≤V∆¸[ÊóB –¢V«6R$Üó7F˜&ñRG∑7FFRÊfñ∆&∆U6V6ˆÊG2ÁFÙñÁBÇó“2+r9¶∆ˆáíG∑7FFRÁVÊFñÊtWá˜'G7“"ê–¢Á6WD6ˆÁFVÁDñÁFVÁBÜ˜V‰7FófóGíáFÜó2ííÁ6WDˆÊvˆñÊráG'VRíÁ6WDˆÊ«î∆W'DˆÊ6RáG'VRê–¢Á6WD6FVv˜'íÑÊ˜Fñfñ6Fñˆ‰6ˆ◊B‰4DTtı%ïı4U%dî4RíÁ6WDf˜&Vw&˜VÊE6W'fñ6T&VÜfñ˜"ÑÊ˜Fñfñ6Fñˆ‰6ˆ◊B‰dı$Tu$ıT‰Eı4U%dî4UÙî‘‘TDîDRê–¢Á6WEfó6ñ&ñ∆óGíÜñbá&ófFRíÊ˜Fñfñ6Fñˆ‰6ˆ◊BÂdï4î$îƒïEïı$ïdDRV«6RÊ˜Fñfñ6Fñˆ‰6ˆ◊BÂdï4î$îƒïEïıT$ƒî2ê–¢ñbá7FFRÁVÊFñÊu6fW2‚í∞–¢f¬W&6VÁB“7FFRÊWá˜'E&ˆw&W73ÚÊ∆WB≤"+rG≤ÜóB¢íÁFÙñÁBÇó“R"“Û¢" –¢f¬FWáB“ñbÜrÁ6WGFñÊw2Áf«VRÊÊ˜Fñfñ6Fñˆ‰FWFñ«2ê–¢"G∑7FFRÊWá˜'E7FvRÛ¢,H∆Vº:fRg&ˆÁLI≤'“GW&6VÁB+rG∑7FFRÁVÊFñÊu6fW7“fRg&ˆÁLI≤ –¢V«6R%V∂Ã:L:Ï:“Êá,:f∑í&ˆ,:÷å: –¢'Vñ∆FW"Á6WD6ˆÁFVÁEFWáBáFWáBê–¢7FFRÊWá˜'E&ˆw&W73ÚÊ∆WB≤'Vñ∆FW"Á6WE&ˆw&W72É¬ÜóB¢íÁFÙñÁBÇíÊ6ˆW&6Tñ‚É√í∆f«6Rí––¢Û¢'Vñ∆FW"Á6WE&ˆw&W72É√«G'VRê–¢––¢ñbá&ófFRí'Vñ∆FW"Á6WEV&∆ñ5fW'6ñˆ‚ÑÊ˜Fñfñ6Fñˆ‰6ˆ◊B‰'Vñ∆FW"áFÜó2¬&V6˜&FñÊtÊ˜Fñ6R‰4Ñ‰‰T¬íÁ6WE6÷∆ƒñ6ˆ‚Ö"ÊG&v&∆RÊñ5˜&W∆ííÁ6WD6ˆÁFVÁEFóF∆RáFóF∆RíÊ'Vñ∆BÇíê–¢ñbÇ7F˜ñÊrbb6GW&U6W76ñˆ‚bbrÁ6WGFñÊw2Áf«VRÊÊ˜Fñfñ6Fñˆ‰7FñˆÁ2í∞–¢'Vñ∆FW"ÊFD7Fñˆ‚É¬%V∆¸[ÊóBG¥GW&FñˆÁ2Ê∆&V¬ÜrÁ6WGFñÊw2Áf«VRÁ6fTGW&FñˆÂ6V2ó“"¬6ˆÁG&ˆƒñÁFVÁBáFÜó2¬4dR¬&Ê˜Fñfñ6Fñˆ‚"íê–¢ñbá∆‰&÷VBí'Vñ∆FW"ÊFD7Fñˆ‚É¬$FÚ¨:◊LYñ∂"∆6ˆÁG&ˆƒñÁFVÁBáFÜó2≈U4R¬&Ê˜Fñfñ6Fñˆ‚"íê–¢V«6Rñbá7FFRÁ7FGW2ñ‚6WDˆbÑ6GW&U7FGW2Â$T4ı$Dî‰r¬6GW&U7FGW2ÂtïDî‰r¬6GW&U7FGW2Â5D%Dî‰ríí'Vñ∆FW"ÊFD7Fñˆ‚É¬%˜¶7FfóB"¬6ˆÁG&ˆƒñÁFVÁBáFÜó2¬U4R¬&Ê˜Fñfñ6Fñˆ‚"íê–¢V«6R'Vñ∆FW"ÊFD7Fñˆ‚É¬%ˆ∑&H÷˜fB"¬˜V‰7FófóGíáFÜó2¬&W7V÷R“G'VRíê–¢––¢ñbÜ6GW&U6W76ñˆ‚bbrÁ6WGFñÊw2Áf«VRÊÊ˜Fñfñ6Fñˆ‰7FñˆÁ2í'Vñ∆FW"ÊFD7Fñˆ‚É¬%¶7FfóB"¬6ˆÁG&ˆƒñÁFVÁBáFÜó2¬5Dı¬&Ê˜Fñfñ6Fñˆ‚"íê–¢&WGW&‚'Vñ∆FW"Ê'Vñ∆BÇê–¢––¢&ófFRgV‚÷ñ7&˜ÜˆÊUGóRÇì¢ñÁB“ñbÑ'Vñ∆BÂdU%4îÙ‚Â4DµÙîÂB„“3í6W'fñ6TñÊfÚ‰dı$Tu$ıT‰Eı4U%dî4UıEïUÙ‘î5$ıÑÙ‰RV«6R –¢&ófFRgV‚&ˆ6W76ñÊuGóRÇì¢ñÁB“ñbÑ'Vñ∆BÂdU%4îÙ‚Â4DµÙîÂB„“3Rí6W'fñ6TñÊfÚ‰dı$Tu$ıT‰Eı4U%dî4UıEïUÙ‘TDîı$Ù4U54î‰rV«6R6W'fñ6TñÊfÚ‰dı$Tu$ıT‰Eı4U%dî4UıEïUÙDDı5î‰0–¢˜fW'&ñFRgV‚ˆ‰&ñÊBÜñÁFVÁC¢ñÁFVÁCÚì¢î&ñÊFW#Ú“ÁV∆¿–¢˜fW'&ñFRgV‚ˆÂFñ÷V˜WBá7F'DñC¢ñÁB¬fw5GóS¢ñÁBí≤6ˆ÷÷ÊBÖ5Dıì≤66˜RÊ∆VÊ6Ç≤FV∆íÉì≤7F˜6V∆bÇí“––¢˜fW'&ñFRgV‚ˆ‰FW7G&˜íÇí∞–¢6GW&UvÁFVB“f«6S≤6GW&TvVÊW&Fñˆ‚≤∞–¢ñÁ7FÊ6R“ÁV∆¿–¢66˜RÊ6Ê6V¬Çê–¢'V‰6F6ÜñÊr≤6GW&RÁ7F˜Çì≤rÁ7F˜&RÊ6∆˜6RÇí––¢rÁ7FFRÁWFFR≤óBÊ6˜íá7FGW2“ñbÜóBÁ7FGW2”“6GW&U7FGW2‰U%$ı"í6GW&U7FGW2‰U%$ı"V«6R6GW&U7FGW2‰îDƒR¿–¢6W'fñ6U'VÊÊñÊr“f«6R¬fñ∆&∆U6V6ˆÊG2“„«∆‰&÷VB“f«6R∆ÊWáE∆‰6ÜÊvT◊2“ÁV∆¬í––¢7F˜f˜&Vw&˜VÊBÖ5DıÙdı$Tu$ıT‰Eı$T‘ıdRê–¢WFFT6ˆÁG&ˆ«2áFÜó2ê–¢7WW"Êˆ‰FW7G&˜íÇê–¢––¢6ˆ◊Êñˆ‚ˆ&¶V7B∞–¢fˆ∆Fñ∆Rf"ñÁ7FÊ6S¢&W∆ï6W'fñ6SÚ“ÁV∆√≤&ófFR6W@–¢6ˆÁ7Bf¬5D%B“&7¢ÊVFñ˜&W∆íÂ5D%B –¢6ˆÁ7Bf¬4dR“&7¢ÊVFñ˜&W∆íÂ4dR –¢6ˆÁ7Bf¬U4R“&7¢ÊVFñ˜&W∆íÂU4R –¢6ˆÁ7Bf¬5Dı“&7¢ÊVFñ˜&W∆íÂ5Dı –¢6ˆÁ7Bf¬Dï4$’ıƒ‚“&7¢ÊVFñ˜&W∆í‰Dï4$’ıƒ‚ –¢6ˆÁ7Bf¬TDïB“&7¢ÊVFñ˜&W∆í‰TDïB –¢6ˆÁ7Bf¬$’ı44ÑTETƒR“&7¢ÊVFñ˜&W∆í‰$’ı44ÑTETƒR –¢&ófFR6ˆÁ7Bf¬‰ıDîdî4DîÙ‚“–¢––ß––†

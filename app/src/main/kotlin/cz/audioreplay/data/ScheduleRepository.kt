@@ -24,9 +24,11 @@ class ScheduleRepository(private val context: Context) {
                 if (r.isNull("date")) null else LocalDate.parse(r.getString("date")),
                 (0 until dayNumbers.length()).map { DayOfWeek.of(dayNumbers.getInt(it)) }.toSet(),r.getBoolean("enabled"))
         }
-        return ScheduleConfig(json.getBoolean("enabled"),rules).validate()
+        return ScheduleConfig(json.getBoolean("enabled"),rules,
+            if (json.isNull("pausedDate")) null else LocalDate.parse(json.getString("pausedDate"))).validate()
     }
-    private fun encode(config: ScheduleConfig): String = JSONObject().put("enabled",config.enabled).put("rules",JSONArray().apply {
+    private fun encode(config: ScheduleConfig): String = JSONObject().put("enabled",config.enabled)
+        .put("pausedDate",config.manualPauseDate?.toString() ?: JSONObject.NULL).put("rules",JSONArray().apply {
         config.rules.forEach { r -> put(JSONObject().put("id",r.id).put("start",r.start.toString()).put("end",r.end.toString())
             .put("date",r.date?.toString() ?: JSONObject.NULL).put("days",JSONArray(r.days.sortedBy { it.value }.map { it.value })).put("enabled",r.enabled)) }
     }).toString()
@@ -38,7 +40,8 @@ class ScheduleRepository(private val context: Context) {
             prefs[key] = encode(updated.copy(enabled = updated.enabled && updated.rules.any { it.enabled }))
         }
     }
-    suspend fun setEnabled(enabled: Boolean) = update { it.copy(enabled = enabled) }
+    suspend fun setEnabled(enabled: Boolean) = update { it.copy(enabled = enabled,manualPauseDate = if (enabled) null else it.manualPauseDate) }
+    suspend fun pauseForToday(today: LocalDate = LocalDate.now()) = update { it.copy(manualPauseDate = today) }
     suspend fun put(rule: ScheduleRule) = update { config -> config.copy(rules = config.rules.filterNot { it.id == rule.id } + rule.validate()) }
     suspend fun remove(id: String) = update { config -> config.copy(rules = config.rules.filterNot { it.id == id }) }
 }

@@ -46,6 +46,10 @@ class ScheduleServiceTest {
         app.graph.scheduleRepository.update { ScheduleConfig() }
         app.graph.settingsRepository.update { it.copy(onboardingDone = true,doublePress = false,vibration = false) }
         try { block() } finally {
+            if (ReplayService.instance != null && app.graph.state.value.planArmed) {
+                instrumentation.runOnMainSync { ReplayService.instance?.command(ReplayService.DISARM_PLAN) }
+                await("Plan cleanup failed") { !app.graph.state.value.planArmed }
+            }
             instrumentation.runOnMainSync { ReplayService.instance?.command(ReplayService.STOP) }
             await("Service cleanup failed") { ReplayService.instance == null }
             app.graph.scheduleRepository.update { plan }
@@ -79,7 +83,9 @@ class ScheduleServiceTest {
             assertTrue(app.graph.store.availableFrames()>0)
             assertTrue(app.graph.state.value.planArmed)
             instrumentation.runOnMainSync { ReplayService.instance!!.command(ReplayService.PAUSE) }
-            await("Manual pause did not disarm plan") { !app.graph.state.value.planArmed && !app.graph.schedules.value.enabled && app.graph.state.value.status == CaptureStatus.PAUSED }
+            await("Manual pause did not pause the plan for today") { app.graph.state.value.planArmed &&
+                app.graph.schedules.value.enabled && app.graph.schedules.value.manualPauseDate == LocalDate.now() &&
+                app.graph.state.value.status == CaptureStatus.PLANNED }
         }
     }
 
@@ -91,21 +97,26 @@ class ScheduleServiceTest {
             scenario.onActivity { ContextCompat.startForegroundService(it,Intent(it,ReplayService::class.java).setAction(ReplayService.ARM_SCHEDULE)) }
             await("Plan not armed") { app.graph.state.value.planArmed }
             scenario.onActivity { ReplayService.instance!!.command(ReplayService.STOP) }
-            await("Stop failed") { ReplayService.instance == null && !app.graph.schedules.value.enabled }
+            await("Stop did not pause the plan for today") { ReplayService.instance != null && app.graph.schedules.value.enabled &&
+                app.graph.schedules.value.manualPauseDate == LocalDate.now() && app.graph.state.value.status == CaptureStatus.PLANNED }
             Thread.sleep(7000)
-            assertNull(ReplayService.instance)
+            assertNotNull(ReplayService.instance)
+            assertTrue(app.graph.state.value.planArmed)
+            assertFalse(app.graph.state.value.status == CaptureStatus.RECORDING)
             assertEquals(0L,app.graph.store.availableFrames())
         }
     }
 
-    @Test fun absentServiceGetsActivationNotificationInsteadOfBackgroundMicrophone() = fixture {
+    @Test fun absentServiceAttemptsRecoveryAndKeepsActivationFallback() = fixture {
         val now = ZonedDateTime.now().withNano(0)
         app.graph.scheduleRepository.update { ScheduleConfig(true,listOf(oneTime("reminder",now.minusSeconds(5),now.plusSeconds(30)))) }
         await("Rule not loaded") { app.graph.schedules.value.enabled }
         app.sendBroadcast(Intent(app,ScheduleReceiver::class.java).setAction("cz.audioreplay.SCHEDULE_BOUNDARY"))
-        await("Activation reminder missing") { app.getSystemService(NotificationManager::class.java).activeNotifications.any { it.id == 2 } }
-        assertNull(ReplayService.instance)
-        assertNotEquals(CaptureStatus.RECORDING,app.graph.state.value.status)
+        await("Neither recovery nor activation reminder appeared") {
+            app.graph.state.value.planArmed || app.getSystemService(NotificationManager::class.java).activeNotifications.any { it.id == 2 }
+        }
+        if (app.graph.state.value.planArmed) assertTrue(app.graph.state.value.status in setOf(CaptureStatus.RECORDING,CaptureStatus.WAITING,CaptureStatus.STARTING))
+        else assertNull(ReplayService.instance)
     }
 
     @Test fun weeklyAndOneTimeRulesPersistAndCanBeEditedWithoutChangingOthers() = fixture {
@@ -114,6 +125,12 @@ class ScheduleServiceTest {
         app.graph.scheduleRepository.update { ScheduleConfig(false,listOf(first,second)) }
         val reopened = ScheduleRepository(app)
         assertEquals(listOf(first,second),reopened.flow.first().rules)
+        val today = LocalDate.now()
+        reopened.pauseForToday(today)
+        assertEquals(today,reopened.flow.first().manualPauseDate)
+        assertEquals(today,ScheduleRepository(app).flow.first().manualPauseDate)
+        reopened.setEnabled(true)
+        assertNull(reopened.flow.first().manualPauseDate)
         reopened.put(first.copy(end = LocalTime.of(13,0)))
         val edited = reopened.flow.first().rules
         assertEquals(second,edited.first { it.id == "once" })

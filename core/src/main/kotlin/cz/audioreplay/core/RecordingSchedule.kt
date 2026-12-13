@@ -22,7 +22,11 @@ data class ScheduleRule(
     }
 }
 data class ScheduleInterval(val start: Instant,val end: Instant)
-data class ScheduleConfig(val enabled: Boolean = false,val rules: List<ScheduleRule> = emptyList()) {
+data class ScheduleConfig(
+    val enabled: Boolean = false,
+    val rules: List<ScheduleRule> = emptyList(),
+    val manualPauseDate: LocalDate? = null,
+) {
     fun validate(): ScheduleConfig {
         require(rules.size <= 64 && rules.map { it.id }.distinct().size == rules.size) { "Plán může obsahovat nejvýše 64 různých intervalů." }
         rules.forEach { it.validate() }
@@ -42,6 +46,12 @@ object ScheduleClock {
             val dates = rule.date?.let { listOf(it) } ?: ( -1L..8L ).map { today.plusDays(it) }.filter { it.dayOfWeek in rule.days }
             dates.map { rule.occurrence(it,zone) }.filter { it.end > it.start && it.end > now }
         }.sortedBy { it.start }
+        if (config.manualPauseDate == today) {
+            val nextDayStart = intervals.firstOrNull {
+                it.start > now && it.start.atZone(zone).toLocalDate() > today
+            }?.start
+            return ScheduleDecision(false,nextDayStart)
+        }
         var until = intervals.filter { it.start <= now }.maxOfOrNull { it.end }
         if (until != null) {
             for (interval in intervals) if (interval.start <= until && interval.end > until) until = interval.end

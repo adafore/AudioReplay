@@ -13,16 +13,19 @@ class AacExporter {
     fun encode(snapshot: SegmentStore.Snapshot, target: File, bitrate: Int, gainDb: Int = 0, preventClipping: Boolean = false, onProgress: (Float) -> Unit = {}, checkActive: () -> Unit = {}) {
         require(gainDb in 0..18)
         var peak = 0
+        var scannedFrames = 0L
         if (preventClipping) PcmReader(snapshot.slices).use { reader ->
             val bytes = ByteArray(16384)
             while (true) {
                 checkActive()
                 val count = reader.read(bytes,bytes.size)
                 if (count == 0) break
+                scannedFrames += count / 2
                 for (i in 0 until count step 2) {
                     val sample = (((bytes[i+1].toInt() and 255) shl 8) or (bytes[i].toInt() and 255)).toShort().toInt()
                     peak = maxOf(peak,kotlin.math.abs(sample))
                 }
+                onProgress((0.15 * scannedFrames / snapshot.frames).toFloat().coerceIn(0f,0.15f))
             }
         }
         val factor = if (preventClipping) PcmGain.safeFactor(peak,gainDb) else 10.0.pow(gainDb/20.0)
@@ -63,7 +66,10 @@ class AacExporter {
                             codec.queueInputBuffer(index, 0, count, fedFrames * 1_000_000L / snapshot.sampleRate,
                                 if (count == 0) MediaCodec.BUFFER_FLAG_END_OF_STREAM else 0)
                             fedFrames += count / 2; inputEnded = count == 0; progress = true
-                            onProgress((fedFrames.toDouble() / snapshot.frames).toFloat().coerceIn(0f,1f))
+                            val encodeProgress = if (preventClipping)
+                                (0.15 + 0.80 * fedFrames.toDouble() / snapshot.frames).toFloat()
+                            else (fedFrames.toDouble() / snapshot.frames).toFloat()
+                            onProgress(encodeProgress.coerceIn(0f,if (preventClipping) 0.95f else 1f))
                         }
                     }
                     var output = codec.dequeueOutputBuffer(info, 10_000)
@@ -94,6 +100,7 @@ class AacExporter {
                 }
             }
             check(written > 0 && fedFrames == snapshot.frames) { "Export neobsahuje kompletní zvuk." }
+            onProgress(if (preventClipping) 0.95f else 1f)
             muxer.stop(); started = false
             RandomAccessFile(target, "rw").use { it.fd.sync() }
             check(target.length() > 0)

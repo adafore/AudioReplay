@@ -2,11 +2,11 @@
 
 Uložte zvuk, který už zazněl. Nativní aplikace pro Android s průběžným diskovým bufferem, rychlým uložením posledních minut a úpravami nahrávek. České rozhraní, světlý i tmavý motiv, bez cloudu a bez oprávnění k internetu.
 
-**[Stáhnout nejnovější APK zdarma](https://github.com/adafore/AudioReplay/releases/latest)** · [Změny ve verzi 1.3.0](CHANGELOG.md) · [Výsledky testů](TESTOVANI.md)
+**[Stáhnout nejnovější APK zdarma](https://github.com/adafore/AudioReplay/releases/latest)** · [Změny ve verzi 1.4.0](CHANGELOG.md) · [Výsledky testů](TESTOVANI.md)
 
 ## Instalace do telefonu
 
-1. V telefonu otevřete odkaz na nejnovější vydání a v části **Assets** stáhněte soubor `AudioReplay-1.3.0.apk`.
+1. V telefonu otevřete odkaz na nejnovější vydání a v části **Assets** stáhněte soubor `AudioReplay-1.4.0.apk`.
 2. Otevřete stažený soubor. Pokud Android požádá o povolení instalace z prohlížeče nebo správce souborů, potvrďte je pro tuto instalaci.
 3. Otevřete AudioReplay, projděte úvod a klepněte na **Spustit**. Pro záznam povolte mikrofon. Oznámení jsou volitelná.
 
@@ -15,7 +15,7 @@ Podporován je Android 10 a novější. Obchod Google Play ani placený účet n
 ## Používání
 
 - **Buffer** uchovává až 60 minut; výchozí je 30 minut. Délka ukládaného úseku je nezávislá, výchozí 5 minut. Předvolby bufferu jsou 5/10/20/30/60 minut, úseku 1/2,5/5/10/20/30 minut. Číselné pole a posuvník dovolují i jiné hodnoty od 10 s.
-- **Uložit** vytvoří M4A z reálně dostupné historie a nahrávání pokračuje. Pokud historie ještě nestačí, uloží se její dostupná část. Fronta přijme nejvýše 3 souběžně zadané úlohy.
+- **Uložit** vytvoří M4A z reálně dostupné historie a nahrávání pokračuje. Pokud historie ještě nestačí, uloží se její dostupná část. Při dlouhém ukládání obrazovka Záznam i oznámení ukazují fázi a průběh exportu; procenta jsou orientační, zveřejnění souboru může trvat různě dlouho. Fronta přijme nejvýše 3 souběžně zadané úlohy.
 - **Pozastavit** vypne mikrofon a zachová dosavadní historii pro uložení. Pokračování začne novou souvislou historii. **Zastavit** zruší dočasný buffer, dokončené nahrávky ponechá a již zadané ukládání dokončí.
 - **Automatické navázání po výpadku:** při dočasném zabrání mikrofonu hovorem či jinou aplikací přejde záznam do stavu **Čekám na mikrofon**. Po uvolnění automaticky naváže na dosavadní buffer. Při chybě zvukového vstupu kontroluje jeho dostupnost každé 2 sekundy a podle potřeby znovu otevře AudioRecord ve stejném formátu. Ztlumený stream ponechává Androidu k automatickému obnovení, nepřetahuje se s druhou aplikací opakovaným spouštěním. Ruční Pozastavit/Zastavit čekání zruší. Při odebraném oprávnění nebo chybě úložiště je potřeba zásah uživatele.
 - Během výpadku se nezapisuje náhradní ticho. Předchozí a následující zachycený zvuk se v uloženém úseku spojí; chybějící dobu nelze zpětně obnovit. Počet přerušení a upozornění jsou na obrazovce Záznam. Dostupná historie udává délku skutečně zachyceného zvuku.
@@ -29,13 +29,13 @@ Podporován je Android 10 a novější. Obchod Google Play ani placený účet n
 
 Na záložce **Plán** přidejte jednorázový interval s datem nebo týdenní interval s vybranými dny. Každý interval má začátek a konec. Více intervalů ve stejný den přidejte samostatně; například pro každý pátek vytvořte **07:00–12:00** a **12:30–22:00**. Jsou podporované intervaly přes půlnoc. Překrývající se nebo navazující intervaly se spojí bez restartu bufferu. Limit je 64 intervalů.
 
-Po nastavení klepněte v otevřené aplikaci na **Aktivovat plán**. Android 12+ může vyžádat zvláštní přístup **Budíky a připomenutí** pro přesné časy. Je potřeba také oprávnění mikrofonu. Povolená oznámení umožní připomenout novou aktivaci po přerušení služby.
+Po nastavení klepněte v otevřené aplikaci na **Aktivovat plán**. Android 12+ může vyžádat zvláštní přístup **Budíky a připomenutí** pro přesné časy. Je potřeba také oprávnění mikrofonu. Pokud Android službu ukončí během aktivního intervalu, přesný alarm se každých 15 minut pokusí službu obnovit. Jestli Android spuštění mikrofonu odmítne, aplikace zobrazí připomenutí pro ruční aktivaci; proto jsou oznámení pro plán užitečná.
 
 Aktivace spustí foreground službu typu microphone, dokud je aplikace viditelná. Mezi intervaly služba čeká, ale **AudioRecord je zavřený a mikrofon vypnutý**. Nejbližší začátek či konec hlídá jeden přesný AlarmManager alarm; služba při běhu zároveň vyhodnocuje aktuální plán. Časy jsou místní časy telefonu. Při změně času, časového pásma nebo restartu se alarmy přepočítají. Neexistující čas při jarním posunu se posune vpřed, při opakované podzimní hodině se použije první výskyt.
 
-**Konec intervalu jen vypne mikrofon a zachová dostupný buffer pro ruční uložení. Automaticky nic neukládá.** Další spuštění začíná novou historii. Nejde o trvalou nahrávku celého několikahodinového intervalu. Ruční Spustit, Pozastavit nebo Zastavit přebírá ovládání a vypne plán; Zastavit navíc smaže dočasný buffer stejně jako dříve. Při vypnutí posledního aktivního intervalu se plán pozastaví a buffer ponechá.
+**Konec intervalu jen vypne mikrofon a zachová dostupný buffer pro ruční uložení. Automaticky nic neukládá.** Další spuštění začíná novou historii. Nejde o trvalou nahrávku celého několikahodinového intervalu. Ruční Pozastavit vypne nahrávání do konce místního dne; následující den plán pokračuje. Ruční Zastavit navíc smaže dočasný buffer, ale také pozastaví plán do zítřka. V záložce Plán lze plán vypnout úplně. Při vypnutí posledního aktivního intervalu se plán pozastaví a buffer ponechá.
 
-Pokud Android **úplně ukončí proces** nebo se telefon restartuje, mikrofon se z alarmu skrytě nespouští. Připravené intervaly zůstanou uložené a oznámení nabídne opětovnou aktivaci. Ta vyžaduje klepnutí uživatele. Vynucené zastavení aplikace v nastavení Androidu blokuje její alarmy a oznámení do dalšího otevření. HyperOS může běžící službu omezovat správcem baterie; dlouhý test na fyzickém telefonu není nahrazen testy emulátoru.
+Pokud Android **úplně ukončí proces**, alarmy se pokoušejí obnovit službu v aktivním intervalu. Android může kvůli pravidlům oprávnění mikrofonu odmítnout jeho otevření z pozadí; v takovém případě oznámení nabídne opětovnou aktivaci klepnutím uživatele. Po restartu telefonu se služba obnoví jen tehdy, pokud to dovolí verze Androidu a oprávnění; aplikace zobrazí připomenutí nebo zkusí službu obnovit při nejbližším plánovaném alarmu. Vynucené zastavení aplikace v nastavení Androidu blokuje její alarmy a oznámení do dalšího otevření. Opakované pokusy během aktivního intervalu mohou zvýšit spotřebu baterie. HyperOS může běžící službu omezovat správcem baterie; dlouhý test na fyzickém telefonu není nahrazen testy emulátoru.
 
 ## Widget a oznámení
 

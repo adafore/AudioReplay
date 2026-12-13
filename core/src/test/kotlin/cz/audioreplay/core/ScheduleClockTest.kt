@@ -16,6 +16,12 @@ class ScheduleClockTest {
     @Test fun disabledPlanHasNoWakeup() {
         assertEquals(ScheduleDecision(false,null),ScheduleClock.evaluate(ScheduleConfig(false,listOf(morning)),instant(friday,"08:00"),zone))
     }
+    @Test fun manualPauseSkipsRemainingIntervalsUntilNextLocalDay() {
+        val config = ScheduleConfig(true,listOf(morning,afternoon),manualPauseDate = friday)
+        assertEquals(ScheduleDecision(false,instant(friday.plusWeeks(1),"07:00")),
+            ScheduleClock.evaluate(config,instant(friday,"09:00"),zone))
+        assertTrue(ScheduleClock.evaluate(config,instant(friday.plusWeeks(1),"09:00"),zone).record)
+    }
     @Test fun fridayStartsAtSeven() {
         assertEquals(ScheduleDecision(false,instant(friday,"07:00")),decision("06:59"))
         assertEquals(ScheduleDecision(true,instant(friday,"12:00")),decision("07:00"))

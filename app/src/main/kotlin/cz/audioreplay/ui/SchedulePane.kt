@@ -60,22 +60,26 @@ private fun ScheduleRule.description(): String = date?.format(dateFormat) ?: day
         Card(Modifier.fillMaxWidth()) {
             Column(Modifier.padding(20.dp),verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text(if (state.planArmed) "Plán je aktivní" else "Plán není aktivní",style = MaterialTheme.typography.titleMedium)
-                Text(if (state.planArmed) "Mezi intervaly je mikrofon vypnutý. Služba čeká na další čas." else "Po nastavení intervalů aktivujte plán v otevřené aplikaci. Potom může pracovat i se zhasnutou obrazovkou.")
+                val pausedToday = config.manualPauseDate == LocalDate.now()
+                Text(if (pausedToday) "Nahrávání je ručně vypnuté do zítřka. Potom se plán znovu řídí nastavenými intervaly."
+                    else if (state.planArmed) "Mezi intervaly je mikrofon vypnutý. Pokud se služba ukončí, plán se bude pokoušet obnovit každých 15 minut."
+                    else "Po nastavení intervalů aktivujte plán v otevřené aplikaci. Potom může pracovat i se zhasnutou obrazovkou.")
                 state.nextPlanChangeMs?.let { millis ->
                     val time = Instant.ofEpochMilli(millis).atZone(ZoneId.systemDefault()).format(DateTimeFormatter.ofPattern("EEE d. M. HH:mm",Locale.forLanguageTag("cs")))
                     Text(if (state.status == CaptureStatus.PLANNED) "Další spuštění: $time" else "Plánované vypnutí: $time")
                 }
-                if (config.enabled && !state.planArmed) Text("Po ukončení služby nebo restartu telefonu je nutná nová aktivace.",color = MaterialTheme.colorScheme.error)
+                if (config.enabled && !state.planArmed) Text("Čekám na pokus o obnovení služby. Pokud Android spuštění mikrofonu odmítne, přijde připomenutí k ruční aktivaci.",color = MaterialTheme.colorScheme.error)
                 if (!exact) Text("Při aktivaci Android požádá o povolení přesných budíků a připomenutí.",style = MaterialTheme.typography.bodySmall)
-                Button(onClick = { if (state.planArmed) ReplayService.instance?.command(ReplayService.PAUSE) else activate() },
+                Button(onClick = { if (state.planArmed && !pausedToday) ReplayService.instance?.command(ReplayService.PAUSE) else activate() },
                     enabled = state.planArmed || config.rules.any { it.enabled }) {
-                    Icon(if (state.planArmed) Icons.Default.Pause else Icons.Default.PlayArrow,null)
-                    Spacer(Modifier.width(8.dp)); Text(if (state.planArmed) "Vypnout plán" else "Aktivovat plán")
+                    Icon(if (state.planArmed && !pausedToday) Icons.Default.Pause else Icons.Default.PlayArrow,null)
+                    Spacer(Modifier.width(8.dp)); Text(if (state.planArmed && !pausedToday) "Vypnout do zítřka" else if (pausedToday) "Zapnout dnes" else "Aktivovat plán")
                 }
+                if (state.planArmed) TextButton(onClick = { ReplayService.instance?.command(ReplayService.DISARM_PLAN) }) { Text("Vypnout plán úplně") }
             }
         }
         Text("Konec intervalu vypne mikrofon a ponechá buffer pro ruční uložení. Další spuštění začne novou historii. Nejde o automatické uložení celého intervalu.",style = MaterialTheme.typography.bodySmall)
-        Text("Ruční Pozastavit nebo Zastavit vypne také plán. Překrývající se intervaly se spojí.",style = MaterialTheme.typography.bodySmall)
+        Text("Ruční Pozastavit vypne nahrávání do zítřka. Překrývající se intervaly se spojí. Plán lze také vypnout úplně.",style = MaterialTheme.typography.bodySmall)
         if (!notifications) {
             Text("Povolte oznámení pro připomenutí aktivace, pokud Android službu ukončí.",style = MaterialTheme.typography.bodySmall)
             TextButton(onClick = { context.startActivity(Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(Settings.EXTRA_APP_PACKAGE,context.packageName)) }) { Text("Nastavení oznámení") }
